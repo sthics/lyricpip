@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  /* Two inks per song, both taken from the cover. These are the no-cover defaults. */
+  :root { --ground: #17404a; --ink: #f4cfa6; --soft: #b5a58c; --faint: #3a5a5b; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: transparent; overflow: hidden; cursor: default;
+    -webkit-user-select: none; user-select: none; }
+  .sleeve { position: absolute; inset: 0; border-radius: 12px; overflow: hidden;
+    display: flex; flex-direction: column; background: var(--ground); color: var(--ink);
+    font-family: "Avenir Next", "Helvetica Neue", sans-serif; transition: background-color .6s, color .6s; }
+
+  #lyrics { position: relative; flex: 1; min-height: 0; overflow-y: auto; margin-top: 12px; padding: 0 20px;
+    -webkit-mask-image: linear-gradient(#000 calc(100% - 26px), transparent); }
+  #lyrics::-webkit-scrollbar { display: none; }
+  /* Room for the last line to reach the top. A block, not padding: padding would push the footer out. */
+  #lyrics.timed::after { content: ""; display: block; height: 100vh; }
+  .line { color: var(--soft); font-size: 16px; font-weight: 500; line-height: 1.3; padding: 4px 0;
+    overflow-wrap: anywhere; }
+  .line.active { color: var(--ink); font-family: "Avenir Next Condensed", "Avenir Next", sans-serif;
+    font-size: 34px; font-weight: 700; line-height: 1.05; letter-spacing: -.01em; padding: 5px 0 9px;
+    transform-origin: left top; }
+  .line.active.long { font-size: 26px; }
+  .line.empty::after { content: "♪"; }
+  .plain { font-size: 16px; font-weight: 500; line-height: 1.5; white-space: pre-wrap;
+    padding-bottom: 20px; }
+  .note { color: var(--soft); font-size: 13px; padding: 6px 0 10px; }
+  .msg { font-family: "Avenir Next Condensed", "Avenir Next", sans-serif; font-size: 34px;
+    font-weight: 700; line-height: 1.05; padding-top: 28px; }
+
+  footer { flex: none; display: flex; align-items: center; gap: 11px; padding: 10px 12px 12px 20px; }
+  footer[hidden], #art[hidden] { display: none; }
+  #art { width: 42px; height: 42px; border-radius: 3px; object-fit: cover; flex: none; pointer-events: none; }
+  .meta { min-width: 0; flex: 1; line-height: 1.3; }
+  .meta div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #title { font-size: 13px; font-weight: 600; }
+  #artist { font-size: 12px; font-weight: 500; color: var(--soft); }
+  .controls { display: flex; align-items: center; flex: none; }
+  .controls button { width: 34px; height: 34px; border: 0; border-radius: 50%; background: none;
+    color: var(--ink); display: grid; place-items: center; }
+  .controls button:hover { background: var(--faint); }
+  .controls button:active { transform: scale(.92); }
+  .controls button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+  .controls svg { width: 18px; height: 18px; fill: currentColor; pointer-events: none; }
+  #pp { width: 38px; height: 38px; }
+  #pp svg { width: 25px; height: 25px; }
+  .progress { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: var(--faint); }
+  .progress[hidden] { display: none; }
+  #bar { height: 100%; background: var(--ink); transform: scaleX(0); transform-origin: left; }
+  @media (prefers-reduced-motion: reduce) { .sleeve { transition: none; } }
+</style>
+</head>
+<body>
+<div class="sleeve">
+  <div id="lyrics"><div class="msg">Play something on Spotify</div></div>
+  <footer id="footer" hidden>
+    <img id="art" alt="" crossorigin="anonymous" hidden>
+    <div class="meta"><div id="title"></div><div id="artist"></div></div>
+    <div class="controls" id="controls">
+      <button data-cmd="prev" aria-label="Previous track"><svg viewBox="0 0 24 24"><path d="M5 5h2.5v14H5zM19 5v14L8.5 12z"/></svg></button>
+      <button data-cmd="playpause" id="pp" aria-label="Play"><svg viewBox="0 0 24 24"><path id="ppicon" d="M7 4.5v15L19.5 12z"/></svg></button>
+      <button data-cmd="next" aria-label="Next track"><svg viewBox="0 0 24 24"><path d="M16.5 5H19v14h-2.5zM5 5l10.5 7L5 19z"/></svg></button>
+    </div>
+  </footer>
+  <div class="progress" id="progress" hidden><div id="bar"></div></div>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const box = $('lyrics'), art = $('art'), root = document.documentElement.style;
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const S = { trackId: null, lines: [], els: [], active: -2,
+              basePos: 0, baseAt: performance.now(), duration: 0, playing: false };
+
+  // --- Colour: pick a ground and an ink from the cover ---
+  const lum = c => { const [r, g, b] = c.map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
+    return .2126 * r + .7152 * g + .0722 * b; };
+  const contrast = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+  const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+  const chroma = c => (Math.max(...c) - Math.min(...c)) / 255;
+  const css = c => `rgb(${c.join(',')})`;
+
+  function resetInks() { for (const v of ['--ground', '--ink', '--soft', '--faint']) root.removeProperty(v); }
+
+  function inksFromCover() {
+    const n = 48, cv = document.createElement('canvas'); cv.width = cv.height = n;
+    const cx = cv.getContext('2d'); cx.drawImage(art, 0, 0, n, n);
+    const px = cx.getImageData(0, 0, n, n).data, bins = new Map();
+    for (let i = 0; i < px.length; i += 4) {
+      const k = (px[i] >> 5) << 6 | (px[i + 1] >> 5) << 3 | px[i + 2] >> 5;
+      const b = bins.get(k) || [0, 0, 0, 0];
+      b[0] += px[i]; b[1] += px[i + 1]; b[2] += px[i + 2]; b[3]++; bins.set(k, b);
+    }
+    const colours = [...bins.values()].map(b => ({ c: [0, 1, 2].map(i => Math.round(b[i] / b[3])), n: b[3] }));
+    const best = score => colours.reduce((a, b) => score(b) > score(a) ? b : a).c;
+    let ground = best(x => x.n * (.12 + chroma(x.c)));
+    let ink = best(x => Math.sqrt(x.n) * (.25 + chroma(x.c)) * Math.min(contrast(x.c, ground), 7) ** 2);
+    // Push the ink lighter or darker, whichever way has more room, until it reads comfortably.
+    const end = contrast([255, 255, 255], ground) > contrast([0, 0, 0], ground) ? [255, 255, 255] : [0, 0, 0];
+    if ((lum(ink) > lum(ground)) !== (end[0] === 255)) ink = mix(ground, end, .7);
+    for (let i = 0; i < 24 && contrast(ink, ground) < 8; i++) ink = mix(ink, end, .15);
+    // Mid-tone grounds can't reach that on ink alone, so move the ground away too.
+    const away = end.map(v => 255 - v);
+    for (let i = 0; i < 24 && contrast(ink, ground) < 8; i++) ground = mix(ground, away, .08);
+    root.setProperty('--ground', css(ground)); root.setProperty('--ink', css(ink));
+    root.setProperty('--soft', css(mix(ground, ink, .72))); root.setProperty('--faint', css(mix(ground, ink, .2)));
+  }
+  art.addEventListener('load', () => { art.hidden = false; try { inksFromCover(); } catch { resetInks(); } });
+  art.addEventListener('error', () => { art.hidden = true; resetInks(); });
+
+  // --- Content ---
+  function show(cls, text) { const d = document.createElement('div'); d.className = cls; d.textContent = text; box.appendChild(d); return d; }
+  function clear() { box.replaceChildren(); box.classList.remove('timed'); box.scrollTop = 0; S.lines = []; S.els = []; S.active = -2; }
+  const msg = text => { clear(); show('msg', text); };
+
+  function np(s) {
+    const idle = s.state === 'idle';
+    $('footer').hidden = $('progress').hidden = idle;
+    if (idle) {
+      if (S.trackId !== null) { S.trackId = null; S.playing = false; art.removeAttribute('src'); art.hidden = true; resetInks(); msg('Play something on Spotify'); }
+      return;
+    }
+    if (s.id !== S.trackId) {
+      S.trackId = s.id;
+      $('title').textContent = s.title; $('artist').textContent = s.artist;
+      if (s.artwork) art.src = s.artwork; else { art.removeAttribute('src'); art.hidden = true; resetInks(); }
+      msg('Finding lyrics…');
+    }
+    S.basePos = s.position; S.baseAt = performance.now(); S.duration = s.duration; S.playing = s.playing;
+    $('pp').setAttribute('aria-label', s.playing ? 'Pause' : 'Play');
+    $('ppicon').setAttribute('d', s.playing ? 'M6.5 5h4v14h-4zM13.5 5h4v14h-4z' : 'M7 4.5v15L19.5 12z');
+  }
+
+  function lyrics(l) {
+    if (l.id !== S.trackId) return; // stale response for a previous track
+    if (l.synced && l.synced.length) {
+      clear(); box.classList.add('timed'); S.lines = l.synced;
+      S.els = l.synced.map(({ text }) => show('line' + (text ? '' : ' empty') + (text.length > 62 ? ' long' : ''), text));
+    } else if (l.plain) { clear(); show('note', 'These lyrics aren’t timed. Scroll to follow along.'); show('plain', l.plain); }
+    else if (l.instrumental) msg('Instrumental');
+    else if (l.error) { msg('Couldn’t load lyrics'); show('note', 'Check your connection, then replay the song.'); console.error(l.error); }
+    else msg('No lyrics for this one');
+  }
+
+  // Interpolate playback position between 1s polls.
+  function tick() {
+    const pos = S.basePos + (S.playing ? (performance.now() - S.baseAt) / 1000 : 0);
+    if (S.duration) $('bar').style.transform = `scaleX(${Math.min(pos / S.duration, 1)})`;
+    if (S.lines.length) {
+      let i = -1, lo = 0, hi = S.lines.length - 1;
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (S.lines[m].t <= pos) { i = m; lo = m + 1; } else hi = m - 1; }
+      if (i !== S.active) {
+        S.els[S.active]?.classList.remove('active');
+        S.active = i;
+        const el = S.els[i];
+        el?.classList.add('active');
+        // Start exactly at the previous line, so it stays whole above the current one.
+        box.scrollTo({ top: S.els[Math.max(i - 1, 0)].offsetTop, behavior: still.matches ? 'auto' : 'smooth' });
+        if (el && !still.matches) el.animate([{ transform: 'scale(.6)' }, { transform: 'none' }], { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1)' });
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  $('controls').addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (b) { window.ipc.postMessage(b.dataset.cmd); if (e.detail) b.blur(); }
+  });
+  document.addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) window.ipc.postMessage('drag'); });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') window.ipc.postMessage('hide');
+    if (e.key === 'q' || e.key === 'Q') window.ipc.postMessage('quit');
+  });
+
+  window.lp = { np, lyrics };
+  window.ipc.postMessage('ready');
+})();
+</script>
+</body>
+</html>
