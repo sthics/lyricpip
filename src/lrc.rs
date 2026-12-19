@@ -1,6 +1,6 @@
 //! Minimal LRC parser: `[mm:ss.xx]text`, multiple timestamps per line, metadata tags ignored.
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Line {
     /// Seconds from track start.
     pub t: f64,

@@ -12,23 +12,35 @@
     display: flex; flex-direction: column; background: var(--ground); color: var(--ink);
     font-family: "Avenir Next", "Helvetica Neue", sans-serif; transition: background-color .6s, color .6s; }
 
-  #lyrics { position: relative; flex: 1; min-height: 0; overflow-y: auto; margin-top: 12px; padding: 0 20px;
+  #lyrics { position: relative; flex: 1; min-height: 0; overflow-y: auto; margin-top: 12px; padding: 0 46px 0 20px;
     -webkit-mask-image: linear-gradient(#000 calc(100% - 26px), transparent); }
   #lyrics::-webkit-scrollbar { display: none; }
   /* Room for the last line to reach the top. A block, not padding: padding would push the footer out. */
   #lyrics.timed::after { content: ""; display: block; height: 100vh; }
   .line { color: var(--soft); font-size: 16px; font-weight: 500; line-height: 1.3; padding: 4px 0;
-    overflow-wrap: anywhere; }
+    overflow-wrap: anywhere; transform-origin: left top; }
+  .timed .line:hover { color: var(--ink); }
   .line.active { color: var(--ink); font-family: "Avenir Next Condensed", "Avenir Next", sans-serif;
-    font-size: 34px; font-weight: 700; line-height: 1.05; letter-spacing: -.01em; padding: 5px 0 9px;
-    transform-origin: left top; }
+    font-size: 34px; font-weight: 700; line-height: 1.05; letter-spacing: -.01em; padding: 5px 0 9px; }
   .line.active.long { font-size: 26px; }
   .line.empty::after { content: "♪"; }
   .plain { font-size: 16px; font-weight: 500; line-height: 1.5; white-space: pre-wrap;
     padding-bottom: 20px; }
   .note { color: var(--soft); font-size: 13px; padding: 6px 0 10px; }
+  .note button { font: inherit; font-weight: 600; color: var(--ink); background: none; border: 0;
+    text-decoration: underline; text-underline-offset: 3px; }
+  .note button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .timing #art, .timing [data-cmd="prev"], .timing [data-cmd="next"] { display: none; }
   .msg { font-family: "Avenir Next Condensed", "Avenir Next", sans-serif; font-size: 34px;
     font-weight: 700; line-height: 1.05; padding-top: 28px; }
+
+  #close { position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; border: 0; border-radius: 50%;
+    background: none; color: var(--soft); display: grid; place-items: center; }
+  #close:hover { background: var(--faint); color: var(--ink); }
+  #close:active { transform: scale(.92); }
+  #close:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+  #close svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.5;
+    stroke-linecap: round; pointer-events: none; }
 
   footer { flex: none; display: flex; align-items: center; gap: 11px; padding: 10px 12px 12px 20px; }
   footer[hidden], #art[hidden] { display: none; }
@@ -55,6 +67,7 @@
 <body>
 <div class="sleeve">
   <div id="lyrics"><div class="msg">Play something on Spotify</div></div>
+  <button id="close" aria-label="Close" title="Close. Option-Command-L brings it back."><svg viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
   <footer id="footer" hidden>
     <img id="art" alt="" crossorigin="anonymous" hidden>
     <div class="meta"><div id="title"></div><div id="artist"></div></div>
@@ -72,7 +85,8 @@
   const box = $('lyrics'), art = $('art'), root = document.documentElement.style;
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   const S = { trackId: null, lines: [], els: [], active: -2,
-              basePos: 0, baseAt: performance.now(), duration: 0, playing: false };
+              basePos: 0, baseAt: performance.now(), duration: 0, playing: false,
+              song: null, last: null, offset: 0, timing: null, notice: null, browseUntil: 0, jump: null };
 
   // --- Colour: pick a ground and an ink from the cover ---
   const lum = c => { const [r, g, b] = c.map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
@@ -112,70 +126,194 @@
 
   // --- Content ---
   function show(cls, text) { const d = document.createElement('div'); d.className = cls; d.textContent = text; box.appendChild(d); return d; }
-  function clear() { box.replaceChildren(); box.classList.remove('timed'); box.scrollTop = 0; S.lines = []; S.els = []; S.active = -2; }
+  function clear() { box.replaceChildren(); box.classList.remove('timed'); box.scrollTop = 0; S.lines = []; S.els = []; S.active = -2;
+    S.timing = null; document.body.classList.remove('timing'); meta(); }
+  // The two footer lines: tap-to-sync instructions, a brief notice, or the song.
+  function meta() {
+    let a = S.song?.title || '', b = S.notice || S.song?.artist || '';
+    if (S.timing) {
+      a = 'Press Space as this line starts';
+      b = S.notice || `Line ${S.timing.taps.length + 1} of ${S.timing.texts.length}. Delete undoes, Esc cancels.`;
+    }
+    $('title').textContent = a; $('artist').textContent = b;
+  }
+  let noticeTimer;
+  function notice(text) {
+    S.notice = text; meta(); clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { S.notice = null; meta(); }, 2500);
+  }
+
   const msg = text => { clear(); show('msg', text); };
 
   function np(s) {
     const idle = s.state === 'idle';
     $('footer').hidden = $('progress').hidden = idle;
     if (idle) {
-      if (S.trackId !== null) { S.trackId = null; S.playing = false; art.removeAttribute('src'); art.hidden = true; resetInks(); msg('Play something on Spotify'); }
+      if (S.trackId !== null) { S.trackId = null; S.song = S.last = null; S.playing = false; art.removeAttribute('src'); art.hidden = true; resetInks(); msg('Play something on Spotify'); }
       return;
     }
     if (s.id !== S.trackId) {
-      S.trackId = s.id;
-      $('title').textContent = s.title; $('artist').textContent = s.artist;
+      const unfinished = S.timing?.taps.length;
+      S.trackId = s.id; S.song = s; S.last = null; S.offset = 0; S.notice = null; S.browseUntil = 0; S.jump = null;
       if (s.artwork) art.src = s.artwork; else { art.removeAttribute('src'); art.hidden = true; resetInks(); }
       msg('Finding lyrics…');
+      if (unfinished) notice('Song ended, timing not saved');
     }
-    S.basePos = s.position; S.baseAt = performance.now(); S.duration = s.duration; S.playing = s.playing;
+    const pos = settled(s.position);
+    // Rewinding while timing takes back the taps after that point, so a section can be redone.
+    if (S.timing) {
+      const taps = S.timing.taps, n = taps.length;
+      if (n && pos < taps[n - 1] - 1.5) {
+        while (taps.length && taps[taps.length - 1] > pos) taps.pop();
+        setActive(taps.length); meta();
+      }
+    }
+    S.basePos = pos; S.baseAt = performance.now(); S.duration = s.duration; S.playing = s.playing;
     $('pp').setAttribute('aria-label', s.playing ? 'Pause' : 'Play');
     $('ppicon').setAttribute('d', s.playing ? 'M6.5 5h4v14h-4zM13.5 5h4v14h-4z' : 'M7 4.5v15L19.5 12z');
   }
 
   function lyrics(l) {
     if (l.id !== S.trackId) return; // stale response for a previous track
+    S.last = l; S.offset = l.offset || 0;
     if (l.synced && l.synced.length) {
       clear(); box.classList.add('timed'); S.lines = l.synced;
       S.els = l.synced.map(({ text }) => show('line' + (text ? '' : ' empty') + (text.length > 62 ? ' long' : ''), text));
-    } else if (l.plain) { clear(); show('note', 'These lyrics aren’t timed. Scroll to follow along.'); show('plain', l.plain); }
+    } else if (l.plain) { clear(); 
+      const n = show('note', 'These lyrics aren’t timed. '), b = document.createElement('button');
+      b.textContent = 'Tap to sync them'; b.addEventListener('click', startTiming); n.appendChild(b);
+      show('plain', l.plain); }
     else if (l.instrumental) msg('Instrumental');
     else if (l.error) { msg('Couldn’t load lyrics'); show('note', 'Check your connection, then replay the song.'); console.error(l.error); }
     else msg('No lyrics for this one');
   }
 
+  function setActive(i) {
+    S.els[S.active]?.classList.remove('active');
+    S.active = i;
+    const el = S.els[i];
+    el?.classList.add('active');
+    // Start exactly at the previous line, so it stays whole above the current one.
+    if (performance.now() > S.browseUntil) box.scrollTo({ top: S.els[Math.max(i - 1, 0)].offsetTop, behavior: still.matches ? 'auto' : 'smooth' });
+    if (el && !still.matches) el.animate([{ transform: 'scale(.6)' }, { transform: 'none' }], { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1)' });
+  }
+
+  const position = () => S.basePos + (S.playing ? (performance.now() - S.baseAt) / 1000 : 0);
+  // Move our clock at once, and remember where we left so late readings can be recognised.
+  function jumpTo(t) {
+    const now = performance.now();
+    const left = [...(S.jump && now < S.jump.until ? S.jump.left : []), { pos: position(), at: now }];
+    S.jump = { to: t, at: now, left, until: now + 2000 };
+    S.basePos = t; S.baseAt = now;
+  }
+
+  // Just after a jump, Spotify can still report the old position. Keep our own clock until it catches up.
+  function settled(reported) {
+    const now = performance.now(), j = S.jump;
+    if (!j || now >= j.until) { S.jump = null; return reported; }
+    const off = x => Math.abs(reported - x.pos - (S.playing ? (now - x.at) / 1000 : 0));
+    if (j.left.some(x => off(x) < off({ pos: j.to, at: j.at }))) return position();
+    return Math.max(reported, j.to);
+  }
+  const save = change => window.ipc.postMessage('save:' + JSON.stringify({ id: S.trackId, ...change }));
+
+  // --- Timing: nudge, and tap to sync ---
+  function nudge(by) {
+    if (!S.lines.length) return;
+    S.offset += by;
+    if (S.last) S.last.offset = S.offset;
+    save({ offset: S.offset });
+    notice(S.offset ? `Lyrics ${Math.abs(S.offset)}s ${S.offset < 0 ? 'earlier' : 'later'}` : 'Original timing');
+  }
+
+  function seekToLine(i) {
+    // Just past the line's start, so rounding can't land on the line before.
+    const t = Math.max(0, S.lines[i].t + S.offset + .02);
+    jumpTo(t); S.browseUntil = 0;
+    window.ipc.postMessage('seek:' + t.toFixed(3));
+    setActive(i);
+  }
+
+  function startTiming() {
+    const l = S.last;
+    if (!l || S.timing) return;
+    const texts = (l.synced?.length ? l.synced.map(x => x.text) : (l.plain || '').split('\n'))
+      .map(t => t.trim()).filter(t => t && !/^\[.*\]$/.test(t)); // skip blanks and [Chorus] headings
+    if (!texts.length) return;
+    clear(); box.classList.add('timed'); document.body.classList.add('timing');
+    S.timing = { texts, taps: [] }; S.notice = null; S.browseUntil = 0;
+    S.els = texts.map(t => show('line' + (t.length > 62 ? ' long' : ''), t));
+    setActive(0); meta();
+    jumpTo(0);
+    window.ipc.postMessage('restart');
+  }
+
+  function tap() {
+    const { texts, taps } = S.timing;
+    if (!S.playing) return notice('Press play first');
+    // People tap slightly after they hear the line.
+    taps.push(Math.max(position() - .15, taps.length ? taps[taps.length - 1] + .01 : 0));
+    if (taps.length < texts.length) { setActive(taps.length); meta(); return; }
+    const lines = texts.map((text, i) => ({ t: taps[i], text }));
+    save({ offset: 0, lines });
+    lyrics({ ...S.last, synced: lines, offset: 0 });
+    notice('Saved. This song is synced now.');
+  }
+
   // Interpolate playback position between 1s polls.
   function tick() {
-    const pos = S.basePos + (S.playing ? (performance.now() - S.baseAt) / 1000 : 0);
+    const pos = position();
     if (S.duration) $('bar').style.transform = `scaleX(${Math.min(pos / S.duration, 1)})`;
     if (S.lines.length) {
       let i = -1, lo = 0, hi = S.lines.length - 1;
-      while (lo <= hi) { const m = (lo + hi) >> 1; if (S.lines[m].t <= pos) { i = m; lo = m + 1; } else hi = m - 1; }
-      if (i !== S.active) {
-        S.els[S.active]?.classList.remove('active');
-        S.active = i;
-        const el = S.els[i];
-        el?.classList.add('active');
-        // Start exactly at the previous line, so it stays whole above the current one.
-        box.scrollTo({ top: S.els[Math.max(i - 1, 0)].offsetTop, behavior: still.matches ? 'auto' : 'smooth' });
-        if (el && !still.matches) el.animate([{ transform: 'scale(.6)' }, { transform: 'none' }], { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1)' });
-      }
+      while (lo <= hi) { const m = (lo + hi) >> 1; if (S.lines[m].t + S.offset <= pos) { i = m; lo = m + 1; } else hi = m - 1; }
+      if (i !== S.active) setActive(i);
     }
     requestAnimationFrame(tick);
   }
   requestAnimationFrame(tick);
 
+  $('close').addEventListener('click', e => { e.currentTarget.blur(); window.ipc.postMessage('hide'); });
   $('controls').addEventListener('click', e => {
     const b = e.target.closest('button');
     if (b) { window.ipc.postMessage(b.dataset.cmd); if (e.detail) b.blur(); }
   });
-  document.addEventListener('mousedown', e => { if (e.button === 0 && !e.target.closest('button')) window.ipc.postMessage('drag'); });
+  // Press and move drags the window; press and release on a line jumps to it.
+  let press = null, dragged = false;
+  document.addEventListener('mousedown', e => {
+    dragged = false;
+    press = e.button === 0 && !e.target.closest('button') ? { x: e.screenX, y: e.screenY } : null;
+  });
+  document.addEventListener('mousemove', e => {
+    if (!press) return;
+    if (!(e.buttons & 1)) { press = null; return; }
+    if (Math.hypot(e.screenX - press.x, e.screenY - press.y) > 4) {
+      press = null; dragged = true; window.ipc.postMessage('drag');
+    }
+  });
+  document.addEventListener('mouseup', () => { press = null; });
+  box.addEventListener('click', e => {
+    const i = S.els.indexOf(e.target.closest('.line'));
+    if (!dragged && !S.timing && i >= 0 && S.lines[i]) seekToLine(i);
+  });
+  // Scrolling by hand pauses auto-follow, so there's time to find a line and click it.
+  box.addEventListener('wheel', () => { if (!S.timing) S.browseUntil = performance.now() + 4000; }, { passive: true });
   document.addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (S.timing) {
+      if (e.key === ' ') { e.preventDefault(); if (!e.repeat) tap(); }
+      else if (e.key === 'Backspace') { e.preventDefault(); if (S.timing.taps.pop() !== undefined) { setActive(S.timing.taps.length); meta(); } }
+      else if (e.key === 'Escape') { const l = S.last; clear(); lyrics(l); }
+      return;
+    }
+    if (e.key === '[') nudge(-.5);
+    if (e.key === ']') nudge(.5);
+    if (e.key === 't' || e.key === 'T') startTiming();
     if (e.key === 'Escape') window.ipc.postMessage('hide');
     if (e.key === 'q' || e.key === 'Q') window.ipc.postMessage('quit');
   });
 
-  window.lp = { np, lyrics };
+  window.lp = { np, lyrics, notice };
   window.ipc.postMessage('ready');
 })();
 </script>

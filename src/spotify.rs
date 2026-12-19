@@ -57,7 +57,7 @@ pub fn status() -> Result<Status, String> {
 /// Runs a playback command. Does nothing if Spotify isn't running (rather than launching it).
 pub fn control(command: &str) -> Result<(), String> {
     let script = format!(
-        "if application \"Spotify\" is running then tell application \"Spotify\" to {command}"
+        "if application \"Spotify\" is running then\ntell application \"Spotify\"\n{command}\nend tell\nend if"
     );
     let out = Command::new("osascript")
         .args(["-e", &script])

@@ -2,6 +2,7 @@
 
 use crate::lrc::{self, Line};
 use crate::spotify::NowPlaying;
+use crate::store;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ pub struct Lyrics {
     pub synced: Option<Vec<Line>>,
     pub plain: Option<String>,
     pub instrumental: bool,
+    /// The user's saved nudge, in seconds.
+    pub offset: f64,
     pub error: Option<String>,
 }
 
@@ -34,6 +37,16 @@ impl Record {
 
 pub fn fetch(np: &NowPlaying) -> Lyrics {
     let mut out = Lyrics { id: np.id.clone(), ..Default::default() };
+    match store::path().and_then(|p| store::get(&p, &np.id)) {
+        Ok(saved) => {
+            out.offset = saved.offset;
+            if saved.lines.is_some() {
+                out.synced = saved.lines; // the user's own timing wins
+                return out;
+            }
+        }
+        Err(e) => eprintln!("lyricpip: saved songs: {e}"),
+    }
     match lookup(np) {
         Ok(Some(r)) => {
             out.instrumental = r.instrumental;

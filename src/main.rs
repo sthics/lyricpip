@@ -1,6 +1,7 @@
 mod lrc;
 mod lyrics;
 mod spotify;
+mod store;
 
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -129,6 +130,12 @@ fn main() {
                 "playpause" => control(&control_proxy, "playpause"),
                 "next" => control(&control_proxy, "next track"),
                 "prev" => control(&control_proxy, "previous track"),
+                // Start of tap-to-sync: play from the top, with the keyboard on the popup.
+                "restart" => {
+                    window.set_focus();
+                    let _ = webview.focus();
+                    control(&control_proxy, "set player position to 0\nplay");
+                }
                 "drag" => {
                     let _ = window.drag_window();
                 }
@@ -137,7 +144,22 @@ fn main() {
                     window.set_visible(false);
                 }
                 "quit" => *control_flow = ControlFlow::Exit,
-                _ => {}
+                other => {
+                    if let Some(t) = other.strip_prefix("seek:") {
+                        // Parsed, not passed through: this ends up in an AppleScript.
+                        if let Some(t) = t.parse::<f64>().ok().filter(|t| t.is_finite() && *t >= 0.0) {
+                            control(&control_proxy, format!("set player position to {t:.3}"));
+                        }
+                    } else if let Some(json) = other.strip_prefix("save:") {
+                        let saved = serde_json::from_str(json)
+                            .map_err(|e| e.to_string())
+                            .and_then(|c| store::apply(&store::path()?, c));
+                        if let Err(e) = saved {
+                            eprintln!("lyricpip: save: {e}");
+                            js("notice", "\"Couldn’t save that on this Mac\"");
+                        }
+                    }
+                }
             },
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 *control_flow = ControlFlow::Exit
@@ -148,10 +170,11 @@ fn main() {
 }
 
 /// Sends a playback command off the UI thread, then refreshes the popup without waiting for a poll.
-fn control(proxy: &EventLoopProxy<UserEvent>, command: &'static str) {
+fn control(proxy: &EventLoopProxy<UserEvent>, command: impl Into<String>) {
     let proxy = proxy.clone();
+    let command = command.into();
     thread::spawn(move || {
-        if let Err(e) = spotify::control(command) {
+        if let Err(e) = spotify::control(&command) {
             eprintln!("lyricpip: {command}: {e}");
         }
         if let Ok(s) = spotify::status() {

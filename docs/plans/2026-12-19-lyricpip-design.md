@@ -21,12 +21,18 @@ Floating, always-on-top "picture-in-picture" lyrics window for whatever Spotify 
 3. JS interpolates playback position between polls with `requestAnimationFrame`, highlights the
    active line and smooth-scrolls it to centre. Seek/pause are picked up on the next poll.
 
+## Timing fixes
+- `[` / `]` shift a song's lyrics 0.5s earlier / later.
+- `T` (or the button on untimed lyrics) starts tap-to-sync: the song restarts, Space marks each line,
+  Delete undoes, Esc cancels, rewinding takes back later taps. Saved when the last line is tapped.
+- Both are stored per track id in `~/Library/Application Support/lyricpip/songs.json`.
+
 ## Fallbacks
 Synced → plain (scrollable, no highlight) → "instrumental" → "no lyrics found".
 Spotify not running / stopped → idle message.
 
 ## Controls
-Header buttons: previous / play-pause / next (via `osascript`) · ⌥⌘L toggle · drag anywhere to move · Esc hide · Q quit.
+Header buttons: previous / play-pause / next (via `osascript`) · ⌥⌘L toggle · drag anywhere to move · click a timed line to jump there · `[` `]` nudge · T tap to sync · X button or Esc hide · Q quit.
 
 ## Testing
 Unit tests for LRC parsing, osascript output parsing and title cleaning. Window/hotkey verified manually.
