@@ -5,6 +5,9 @@ pub struct Line {
     /// Seconds from track start.
     pub t: f64,
     pub text: String,
+    /// Estimated from the lines the user did time, rather than known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guess: bool,
 }
 
 pub fn parse(lrc: &str) -> Vec<Line> {
@@ -22,7 +25,7 @@ pub fn parse(lrc: &str) -> Vec<Line> {
         }
         let text = rest.trim().to_string();
         for t in stamps {
-            out.push(Line { t, text: text.clone() });
+            out.push(Line { t, text: text.clone(), guess: false });
         }
     }
     out.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -44,8 +47,8 @@ mod tests {
     fn parses_basic_lines() {
         let l = parse("[00:12.50] Hello\n[01:02.00]World");
         assert_eq!(l, vec![
-            Line { t: 12.5, text: "Hello".into() },
-            Line { t: 62.0, text: "World".into() },
+            Line { t: 12.5, text: "Hello".into(), guess: false },
+            Line { t: 62.0, text: "World".into(), guess: false },
         ]);
     }
 

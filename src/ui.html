@@ -19,7 +19,7 @@
   #lyrics.timed::after { content: ""; display: block; height: 100vh; }
   .line { color: var(--soft); font-size: 16px; font-weight: 500; line-height: 1.3; padding: 4px 0;
     overflow-wrap: anywhere; transform-origin: left top; }
-  .timed .line:hover { color: var(--ink); }
+  .timed .line.hot { color: var(--ink); }
   .line.active { color: var(--ink); font-family: "Avenir Next Condensed", "Avenir Next", sans-serif;
     font-size: 34px; font-weight: 700; line-height: 1.05; letter-spacing: -.01em; padding: 5px 0 9px; }
   .line.active.long { font-size: 26px; }
@@ -30,19 +30,34 @@
   .note button { font: inherit; font-weight: 600; color: var(--ink); background: none; border: 0;
     text-decoration: underline; text-underline-offset: 3px; }
   .note button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-  .timing #art, .timing [data-cmd="prev"], .timing [data-cmd="next"] { display: none; }
+  .controls #done { display: none; width: auto; padding: 0 12px; margin-left: 4px; border-radius: 17px; font: inherit;
+    font-size: 13px; font-weight: 600; background: var(--ink); color: var(--ground); }
+  .timing .controls #done { display: block; }
+  .controls #like svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
+  .controls #like[aria-pressed="true"] svg { fill: currentColor; }
+  .controls #like[hidden] { display: none; }
+  .timing #like, .timing #art, .timing [data-cmd="prev"], .timing [data-cmd="next"] { display: none; }
   .msg { font-family: "Avenir Next Condensed", "Avenir Next", sans-serif; font-size: 34px;
     font-weight: 700; line-height: 1.05; padding-top: 28px; }
 
   #close { position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; border: 0; border-radius: 50%;
     background: none; color: var(--soft); display: grid; place-items: center; }
-  #close:hover { background: var(--faint); color: var(--ink); }
+  #close.hot { background: var(--faint); color: var(--ink); }
   #close:active { transform: scale(.92); }
   #close:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
   #close svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.5;
     stroke-linecap: round; pointer-events: none; }
 
-  footer { flex: none; display: flex; align-items: center; gap: 11px; padding: 10px 12px 12px 20px; }
+  /* Drawer: slides over the lyrics on hover. Opens at once; waits a moment before closing so brushing
+     past the edge doesn't make it flap. */
+  footer { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 11px;
+    padding: 8px 12px 14px 20px; background: var(--ground); box-shadow: 0 -10px 16px 4px var(--ground);
+    transform: translateY(100%); opacity: 0; will-change: transform;
+    transition: transform .42s cubic-bezier(.22,1,.36,1) .18s, opacity .25s ease .18s, background-color .6s, box-shadow .6s; }
+  #close { opacity: 0; transition: opacity .25s ease .18s; }
+  .hover footer, .peek footer, footer:focus-within { transform: none; opacity: 1;
+    transition-delay: 0s; }
+  .hover #close, #close:focus-visible { opacity: 1; transition-delay: 0s; }
   footer[hidden], #art[hidden] { display: none; }
   #art { width: 42px; height: 42px; border-radius: 3px; object-fit: cover; flex: none; pointer-events: none; }
   .meta { min-width: 0; flex: 1; line-height: 1.3; }
@@ -52,7 +67,7 @@
   .controls { display: flex; align-items: center; flex: none; }
   .controls button { width: 34px; height: 34px; border: 0; border-radius: 50%; background: none;
     color: var(--ink); display: grid; place-items: center; }
-  .controls button:hover { background: var(--faint); }
+  .controls button.hot { background: var(--faint); }
   .controls button:active { transform: scale(.92); }
   .controls button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
   .controls svg { width: 18px; height: 18px; fill: currentColor; pointer-events: none; }
@@ -61,7 +76,7 @@
   .progress { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: var(--faint); }
   .progress[hidden] { display: none; }
   #bar { height: 100%; background: var(--ink); transform: scaleX(0); transform-origin: left; }
-  @media (prefers-reduced-motion: reduce) { .sleeve { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .sleeve, footer, #close { transition: none !important; } }
 </style>
 </head>
 <body>
@@ -72,8 +87,10 @@
     <img id="art" alt="" crossorigin="anonymous" hidden>
     <div class="meta"><div id="title"></div><div id="artist"></div></div>
     <div class="controls" id="controls">
+      <button id="like" aria-label="Add to Liked Songs" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M12 20.3 4.2 12.6a4.9 4.9 0 0 1 0-7 4.9 4.9 0 0 1 7 0l.8.8.8-.8a4.9 4.9 0 0 1 7 0 4.9 4.9 0 0 1 0 7z"/></svg></button>
       <button data-cmd="prev" aria-label="Previous track"><svg viewBox="0 0 24 24"><path d="M5 5h2.5v14H5zM19 5v14L8.5 12z"/></svg></button>
       <button data-cmd="playpause" id="pp" aria-label="Play"><svg viewBox="0 0 24 24"><path id="ppicon" d="M7 4.5v15L19.5 12z"/></svg></button>
+      <button id="done">Done</button>
       <button data-cmd="next" aria-label="Next track"><svg viewBox="0 0 24 24"><path d="M16.5 5H19v14h-2.5zM5 5l10.5 7L5 19z"/></svg></button>
     </div>
   </footer>
@@ -130,10 +147,13 @@
     S.timing = null; document.body.classList.remove('timing'); meta(); }
   // The two footer lines: tap-to-sync instructions, a brief notice, or the song.
   function meta() {
+    // Instructions and notices need the drawer open, hovering or not.
+    document.body.classList.toggle('peek', !!(S.notice || S.timing));
     let a = S.song?.title || '', b = S.notice || S.song?.artist || '';
     if (S.timing) {
       a = 'Press Space as this line starts';
-      b = S.notice || `Line ${S.timing.taps.length + 1} of ${S.timing.texts.length}. Delete undoes, Esc cancels.`;
+      const n = S.timing.undo.length;
+      b = S.notice || (!n ? 'Or click the line you hear' : !enough() ? 'Good. Set a few more.' : `${n} set. Add more, or press Done.`);
     }
     $('title').textContent = a; $('artist').textContent = b;
   }
@@ -146,27 +166,33 @@
   const msg = text => { clear(); show('msg', text); };
 
   function np(s) {
-    const idle = s.state === 'idle';
+    const idle = s.state !== 'track';
     $('footer').hidden = $('progress').hidden = idle;
     if (idle) {
-      if (S.trackId !== null) { S.trackId = null; S.song = S.last = null; S.playing = false; art.removeAttribute('src'); art.hidden = true; resetInks(); msg('Play something on Spotify'); }
+      const text = s.state === 'blocked' ? 'lyricpip isn’t allowed to see Spotify' : 'Play something on Spotify';
+      if (S.trackId !== null || S.idleText !== text) {
+        S.trackId = null; S.song = S.last = null; S.playing = false; S.idleText = text;
+        art.removeAttribute('src'); art.hidden = true; resetInks(); msg(text);
+        if (s.state === 'blocked') show('note', 'Open System Settings, Privacy & Security, Automation, and turn on Spotify under lyricpip.');
+      }
       return;
     }
     if (s.id !== S.trackId) {
-      const unfinished = S.timing?.taps.length;
+      setHeart(false); $('like').hidden = !s.id.startsWith('spotify:track:');
+      // A song that ends mid-timing keeps what was set.
+      const kept = S.timing && enough() && saveTiming();
       S.trackId = s.id; S.song = s; S.last = null; S.offset = 0; S.notice = null; S.browseUntil = 0; S.jump = null;
       if (s.artwork) art.src = s.artwork; else { art.removeAttribute('src'); art.hidden = true; resetInks(); }
       msg('Finding lyrics…');
-      if (unfinished) notice('Song ended, timing not saved');
+      if (kept) notice('Timing saved for the last song');
     }
     const pos = settled(s.position);
-    // Rewinding while timing takes back the taps after that point, so a section can be redone.
-    if (S.timing) {
-      const taps = S.timing.taps, n = taps.length;
-      if (n && pos < taps[n - 1] - 1.5) {
-        while (taps.length && taps[taps.length - 1] > pos) taps.pop();
-        setActive(taps.length); meta();
-      }
+    // After rewinding, carry on from the next line already set, so a section can be redone.
+    const T = S.timing;
+    if (T && pos < T.lastTap - 1.5) {
+      const next = [...T.set.keys()].sort((a, b) => a - b).find(i => T.set.get(i) > pos);
+      T.lastTap = pos;
+      if (next !== undefined) { T.cur = next; setActive(next); }
     }
     S.basePos = pos; S.baseAt = performance.now(); S.duration = s.duration; S.playing = s.playing;
     $('pp').setAttribute('aria-label', s.playing ? 'Pause' : 'Play');
@@ -186,6 +212,30 @@
     else if (l.instrumental) msg('Instrumental');
     else if (l.error) { msg('Couldn’t load lyrics'); show('note', 'Check your connection, then replay the song.'); console.error(l.error); }
     else msg('No lyrics for this one');
+  }
+
+  // The app reports the mouse, since the page gets no hover events until the popup is clicked.
+  let hot = null;
+  function hover(at) {
+    document.body.classList.toggle('hover', !!at);
+    const el = at && document.elementFromPoint(at[0], at[1])?.closest('button, .line');
+    if (el === hot) return;
+    hot?.classList.remove('hot'); el?.classList.add('hot'); hot = el;
+  }
+
+  function setHeart(on) {
+    S.liked = on;
+    $('like').setAttribute('aria-pressed', on);
+    $('like').setAttribute('aria-label', on ? 'Remove from Liked Songs' : 'Add to Liked Songs');
+  }
+  function liked(l) {
+    if (l.id === S.trackId && l.liked !== null) setHeart(l.liked);
+    if (l.notice) notice(l.notice); // still worth saying if the song has moved on
+  }
+  function toggleLike() {
+    const on = !S.liked;
+    setHeart(on); // corrected if Spotify refuses
+    window.ipc.postMessage('like:' + JSON.stringify({ id: S.trackId, on }));
   }
 
   function setActive(i) {
@@ -234,49 +284,117 @@
     setActive(i);
   }
 
+  // Tap to sync: the user sets a few lines while the song plays and the rest is worked out.
+  // T.set maps line index to time. T.base holds known times (a retimed song), else null.
   function startTiming() {
     const l = S.last;
     if (!l || S.timing) return;
-    const texts = (l.synced?.length ? l.synced.map(x => x.text) : (l.plain || '').split('\n'))
-      .map(t => t.trim()).filter(t => t && !/^\[.*\]$/.test(t)); // skip blanks and [Chorus] headings
-    if (!texts.length) return;
+    const set = new Map(); let texts, base = null;
+    if (l.synced?.length) {
+      texts = l.synced.map(x => x.text);
+      if (l.synced.some(x => x.guess)) l.synced.forEach((x, i) => { if (!x.guess) set.set(i, x.t + S.offset); });
+      else base = l.synced.map(x => x.t + S.offset);
+    } else texts = (l.plain || '').split('\n').map(t => t.trim()).filter(t => t && !/^\[.*\]$/.test(t));
+    if (!texts.some(t => t)) return;
+    const T = { texts, base, set, undo: [], lastTap: -1, cur: 0 };
+    const at = estimate(T), pos = position();
     clear(); box.classList.add('timed'); document.body.classList.add('timing');
-    S.timing = { texts, taps: [] }; S.notice = null; S.browseUntil = 0;
-    S.els = texts.map(t => show('line' + (t.length > 62 ? ' long' : ''), t));
-    setActive(0); meta();
-    jumpTo(0);
-    window.ipc.postMessage('restart');
+    S.timing = T; S.notice = null; S.browseUntil = 0;
+    S.els = texts.map(t => show('line' + (t ? '' : ' empty') + (t.length > 62 ? ' long' : ''), t));
+    const i = at.findIndex((t, k) => t > pos && texts[k]);
+    T.cur = i < 0 ? texts.length - 1 : i;
+    setActive(T.cur); meta();
+    window.ipc.postMessage('focus');
   }
 
-  function tap() {
-    const { texts, taps } = S.timing;
+  function estimate({ texts, base, set }) {
+    const n = texts.length, end = Math.max(S.duration - 2, 1), keys = [...set.keys()].sort((a, b) => a - b);
+    // Without known times, assume longer lines take longer to sing.
+    let sum = 0;
+    const w = base || texts.map(t => { const x = sum; sum += 8 + t.length; return x; });
+    let out;
+    if (!keys.length) out = base ? [...base] : w.map(x => end * (.05 + .9 * x / sum));
+    else {
+      const first = keys[0], last = keys.at(-1), t0 = set.get(first), t1 = set.get(last);
+      let pace = 1;
+      if (!base) {
+        // The middle pace, so one instrumental break doesn't slow every other line down.
+        const p = keys.slice(1).map((k, j) => (set.get(k) - set.get(keys[j])) / (w[k] - w[keys[j]])).sort((a, b) => a - b);
+        pace = p.length ? p[p.length >> 1] : Math.max(end - t1, 1) / (sum - w[last]);
+      }
+      const after = base || last === n - 1 ? pace : Math.min(pace, Math.max(end - t1, 1) / (w[n - 1] - w[last]));
+      const before = base || !first ? pace : Math.min(pace, t0 / w[first]);
+      out = w.map((x, i) => {
+        if (set.has(i)) return set.get(i);
+        if (i < first) return base ? x : t0 - before * (w[first] - x);
+        if (i > last) return t1 + after * (x - w[last]);
+        const b = keys.find(k => k > i), a = keys[keys.indexOf(b) - 1];
+        const f = w[b] > w[a] ? (x - w[a]) / (w[b] - w[a]) : (i - a) / (b - a);
+        return set.get(a) + f * (set.get(b) - set.get(a));
+      });
+    }
+    for (let i = n - 2; i >= 0; i--) out[i] = Math.min(out[i], out[i + 1]);
+    return out.map(t => Math.max(0, Math.round(t * 1000) / 1000));
+  }
+
+  function setLine(i) {
+    const T = S.timing;
     if (!S.playing) return notice('Press play first');
-    // People tap slightly after they hear the line.
-    taps.push(Math.max(position() - .15, taps.length ? taps[taps.length - 1] + .01 : 0));
-    if (taps.length < texts.length) { setActive(taps.length); meta(); return; }
-    const lines = texts.map((text, i) => ({ t: taps[i], text }));
+    if (!T.texts[i]) return;
+    const t = Math.max(0, position() - .15); // people tap slightly after they hear the line
+    S.notice = null;
+    T.undo.push({ set: new Map(T.set), cur: T.cur });
+    // The newest tap wins over any earlier one that would put lines out of order.
+    for (const [k, v] of T.set) if (k < i ? v >= t : v <= t) T.set.delete(k);
+    T.set.set(i, t); T.lastTap = t;
+    let next = i + 1;
+    while (next < T.texts.length && !T.texts[next]) next++;
+    if (next >= T.texts.length && enough()) return finishTiming();
+    T.cur = Math.min(next, T.texts.length - 1);
+    setActive(T.cur); meta();
+  }
+
+  const enough = () => S.timing.undo.length > 0 && (S.timing.base || S.timing.set.size >= Math.min(2, S.timing.texts.length));
+
+  function saveTiming() {
+    const T = S.timing, at = estimate(T);
+    const lines = T.texts.map((text, i) => ({ t: at[i], text, ...(!T.base && !T.set.has(i) && { guess: true }) }));
     save({ offset: 0, lines });
+    return lines;
+  }
+
+  function cancelTiming() { const l = S.last; clear(); lyrics(l); }
+
+  function finishTiming() {
+    if (!S.timing.undo.length) return cancelTiming();
+    if (!enough()) return notice('Set one more line first');
+    const lines = saveTiming();
     lyrics({ ...S.last, synced: lines, offset: 0 });
-    notice('Saved. This song is synced now.');
+    notice('Saved. Press T if it drifts.');
   }
 
   // Interpolate playback position between 1s polls.
   function tick() {
     const pos = position();
-    if (S.duration) $('bar').style.transform = `scaleX(${Math.min(pos / S.duration, 1)})`;
+    // Redraw the bar only when it moves by half a point, not on every pass.
+    const steps = innerWidth * 2, bar = S.duration ? Math.round(Math.min(pos / S.duration, 1) * steps) / steps : 0;
+    if (bar !== S.bar) { S.bar = bar; $('bar').style.transform = `scaleX(${bar})`; }
     if (S.lines.length) {
       let i = -1, lo = 0, hi = S.lines.length - 1;
       while (lo <= hi) { const m = (lo + hi) >> 1; if (S.lines[m].t + S.offset <= pos) { i = m; lo = m + 1; } else hi = m - 1; }
       if (i !== S.active) setActive(i);
     }
-    requestAnimationFrame(tick);
+    // 20 times a second is plenty for lyrics; the frame callback still pauses it while hidden.
+    setTimeout(() => requestAnimationFrame(tick), 50);
   }
   requestAnimationFrame(tick);
 
   $('close').addEventListener('click', e => { e.currentTarget.blur(); window.ipc.postMessage('hide'); });
   $('controls').addEventListener('click', e => {
     const b = e.target.closest('button');
-    if (b) { window.ipc.postMessage(b.dataset.cmd); if (e.detail) b.blur(); }
+    if (b?.id === 'done') { b.blur(); finishTiming(); }
+    else if (b?.id === 'like') { if (e.detail) b.blur(); toggleLike(); }
+    else if (b) { window.ipc.postMessage(b.dataset.cmd); if (e.detail) b.blur(); }
   });
   // Press and move drags the window; press and release on a line jumps to it.
   let press = null, dragged = false;
@@ -294,16 +412,22 @@
   document.addEventListener('mouseup', () => { press = null; });
   box.addEventListener('click', e => {
     const i = S.els.indexOf(e.target.closest('.line'));
-    if (!dragged && !S.timing && i >= 0 && S.lines[i]) seekToLine(i);
+    if (dragged || i < 0) return;
+    if (S.timing) setLine(i); else if (S.lines[i]) seekToLine(i);
   });
   // Scrolling by hand pauses auto-follow, so there's time to find a line and click it.
   box.addEventListener('wheel', () => { if (!S.timing) S.browseUntil = performance.now() + 4000; }, { passive: true });
   document.addEventListener('keydown', e => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (S.timing) {
-      if (e.key === ' ') { e.preventDefault(); if (!e.repeat) tap(); }
-      else if (e.key === 'Backspace') { e.preventDefault(); if (S.timing.taps.pop() !== undefined) { setActive(S.timing.taps.length); meta(); } }
-      else if (e.key === 'Escape') { const l = S.last; clear(); lyrics(l); }
+      if (e.key === ' ') { e.preventDefault(); if (!e.repeat) setLine(S.timing.cur); }
+      else if (e.key === 'Enter') { e.preventDefault(); finishTiming(); }
+      else if (e.key === 'Backspace') {
+        e.preventDefault();
+        const u = S.timing.undo.pop();
+        if (u) { S.timing.set = u.set; S.timing.cur = u.cur; S.timing.lastTap = -1; setActive(u.cur); meta(); }
+      }
+      else if (e.key === 'Escape') cancelTiming();
       return;
     }
     if (e.key === '[') nudge(-.5);
@@ -313,7 +437,7 @@
     if (e.key === 'q' || e.key === 'Q') window.ipc.postMessage('quit');
   });
 
-  window.lp = { np, lyrics, notice };
+  window.lp = { np, lyrics, notice, liked, hover };
   window.ipc.postMessage('ready');
 })();
 </script>

@@ -79,7 +79,10 @@ mod tests {
     #[test]
     fn nudge_keeps_tapped_lines() {
         let p = temp("nudge");
-        let lines = vec![Line { t: 1.5, text: "x".into() }];
+        let lines = vec![
+            Line { t: 1.5, text: "x".into(), guess: false },
+            Line { t: 4.0, text: "y".into(), guess: true },
+        ];
         apply(&p, change(0.0, Some(lines.clone()))).unwrap();
         apply(&p, change(-0.5, None)).unwrap();
         assert_eq!(get(&p, "a").unwrap(), Saved { offset: -0.5, lines: Some(lines) });

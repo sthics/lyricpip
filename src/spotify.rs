@@ -7,6 +7,8 @@ use std::process::Command;
 pub enum Status {
     /// Spotify isn't running, or nothing is loaded.
     Idle,
+    /// macOS hasn't given us permission to control Spotify.
+    Blocked,
     Track(NowPlaying),
 }
 
@@ -42,6 +44,13 @@ else
   return "IDLE"
 end if
 "#;
+
+const PROCESS: &str = "Spotify";
+
+/// Cheap check that, unlike AppleScript, needs no permission and can't launch Spotify.
+pub fn is_running() -> bool {
+    Command::new("pgrep").args(["-x", PROCESS]).output().is_ok_and(|o| o.status.success())
+}
 
 pub fn status() -> Result<Status, String> {
     let out = Command::new("osascript")
