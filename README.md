@@ -82,3 +82,7 @@ cargo test -- --ignored    # also checks against your own Spotify; only reads
 ```
 
 Lyrics come from LRCLIB's volunteers. lyricpip isn't affiliated with Spotify.
+
+## License
+
+[MIT](LICENSE)
