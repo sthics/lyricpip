@@ -8,14 +8,23 @@ domain="gui/$(id -u)"
 
 stop() {
   launchctl bootout "$domain/$label" 2>/dev/null || true
-  pkill -x lyricpip 2>/dev/null || true
-  while pgrep -x lyricpip >/dev/null; do sleep 0.1; done
+  # Only this user's copy: someone else on this Mac may be running their own.
+  pkill -U "$(id -u)" -x lyricpip 2>/dev/null || true
+  tries=0
+  while pgrep -U "$(id -u)" -x lyricpip >/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 50 ]; then echo "lyricpip won't quit. Quit it yourself and try again." >&2; exit 1; fi
+    sleep 0.1
+  done
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
   stop
   rm -f "$plist"
   cargo uninstall lyricpip
+  data="$HOME/Library/Application Support/lyricpip"
+  rm -f "$data/spotify.json" "$data/spotify.json.tmp"
+  echo "Removed, along with the Spotify sign-in. Your song timings are still in $data/songs.json"
   exit
 fi
 

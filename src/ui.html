@@ -103,7 +103,7 @@
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   const S = { trackId: null, lines: [], els: [], active: -2,
               basePos: 0, baseAt: performance.now(), duration: 0, playing: false,
-              song: null, last: null, offset: 0, timing: null, notice: null, browseUntil: 0, jump: null };
+              song: null, last: null, offset: 0, timing: null, notice: null, browseUntil: 0, jump: null, likeSeq: 0, likeClicked: false };
 
   // --- Colour: pick a ground and an ink from the cover ---
   const lum = c => { const [r, g, b] = c.map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
@@ -171,6 +171,7 @@
     if (idle) {
       const text = s.state === 'blocked' ? 'lyricpip isn’t allowed to see Spotify' : 'Play something on Spotify';
       if (S.trackId !== null || S.idleText !== text) {
+        if (S.timing && enough()) saveTiming();
         S.trackId = null; S.song = S.last = null; S.playing = false; S.idleText = text;
         art.removeAttribute('src'); art.hidden = true; resetInks(); msg(text);
         if (s.state === 'blocked') show('note', 'Open System Settings, Privacy & Security, Automation, and turn on Spotify under lyricpip.');
@@ -178,7 +179,7 @@
       return;
     }
     if (s.id !== S.trackId) {
-      setHeart(false); $('like').hidden = !s.id.startsWith('spotify:track:');
+      setHeart(false); S.likeClicked = false; $('like').hidden = !s.id.startsWith('spotify:track:');
       // A song that ends mid-timing keeps what was set.
       const kept = S.timing && enough() && saveTiming();
       S.trackId = s.id; S.song = s; S.last = null; S.offset = 0; S.notice = null; S.browseUntil = 0; S.jump = null;
@@ -194,14 +195,19 @@
       T.lastTap = pos;
       if (next !== undefined) { T.cur = next; setActive(next); }
     }
-    S.basePos = pos; S.baseAt = performance.now(); S.duration = s.duration; S.playing = s.playing;
-    $('pp').setAttribute('aria-label', s.playing ? 'Pause' : 'Play');
-    $('ppicon').setAttribute('d', s.playing ? 'M6.5 5h4v14h-4zM13.5 5h4v14h-4z' : 'M7 4.5v15L19.5 12z');
+    S.basePos = pos; S.baseAt = performance.now(); S.duration = s.duration; setPlaying(s.playing);
+  }
+
+  function setPlaying(on) {
+    S.playing = on;
+    $('pp').setAttribute('aria-label', on ? 'Pause' : 'Play');
+    $('ppicon').setAttribute('d', on ? 'M6.5 5h4v14h-4zM13.5 5h4v14h-4z' : 'M7 4.5v15L19.5 12z');
+    wake();
   }
 
   function lyrics(l) {
     if (l.id !== S.trackId) return; // stale response for a previous track
-    S.last = l; S.offset = l.offset || 0;
+    S.last = l; S.offset = l.offset || 0; wake();
     if (l.synced && l.synced.length) {
       clear(); box.classList.add('timed'); S.lines = l.synced;
       S.els = l.synced.map(({ text }) => show('line' + (text ? '' : ' empty') + (text.length > 62 ? ' long' : ''), text));
@@ -210,7 +216,7 @@
       b.textContent = 'Tap to sync them'; b.addEventListener('click', startTiming); n.appendChild(b);
       show('plain', l.plain); }
     else if (l.instrumental) msg('Instrumental');
-    else if (l.error) { msg('Couldn’t load lyrics'); show('note', 'Check your connection, then replay the song.'); console.error(l.error); }
+    else if (l.error) { msg('Couldn’t load lyrics'); show('note', 'Check your connection. They’ll appear here once it’s back.'); console.error(l.error); }
     else msg('No lyrics for this one');
   }
 
@@ -229,13 +235,16 @@
     $('like').setAttribute('aria-label', on ? 'Remove from Liked Songs' : 'Add to Liked Songs');
   }
   function liked(l) {
-    if (l.id === S.trackId && l.liked !== null) setHeart(l.liked);
+    // Answers to older clicks, and lookups that began before a click, are out of date.
+    const current = l.seq == null ? !S.likeClicked : l.seq === S.likeSeq;
+    if (l.id === S.trackId && l.liked !== null && current) setHeart(l.liked);
     if (l.notice) notice(l.notice); // still worth saying if the song has moved on
   }
   function toggleLike() {
     const on = !S.liked;
     setHeart(on); // corrected if Spotify refuses
-    window.ipc.postMessage('like:' + JSON.stringify({ id: S.trackId, on }));
+    window.ipc.postMessage('like:' + JSON.stringify({ id: S.trackId, on, seq: ++S.likeSeq }));
+    S.likeClicked = true;
   }
 
   function setActive(i) {
@@ -254,7 +263,7 @@
     const now = performance.now();
     const left = [...(S.jump && now < S.jump.until ? S.jump.left : []), { pos: position(), at: now }];
     S.jump = { to: t, at: now, left, until: now + 2000 };
-    S.basePos = t; S.baseAt = now;
+    S.basePos = t; S.baseAt = now; wake();
   }
 
   // Just after a jump, Spotify can still report the old position. Keep our own clock until it catches up.
@@ -270,7 +279,7 @@
   // --- Timing: nudge, and tap to sync ---
   function nudge(by) {
     if (!S.lines.length) return;
-    S.offset += by;
+    S.offset += by; wake();
     if (S.last) S.last.offset = S.offset;
     save({ offset: S.offset });
     notice(S.offset ? `Lyrics ${Math.abs(S.offset)}s ${S.offset < 0 ? 'earlier' : 'later'}` : 'Original timing');
@@ -373,28 +382,38 @@
     notice('Saved. Press T if it drifts.');
   }
 
-  // Interpolate playback position between 1s polls.
+  // Shows where the song is now, then sleeps until the next line or progress step is due. Paused or
+  // hidden, it doesn't run at all; wake() starts it again whenever something changes.
+  let timer;
+  function wake() { clearTimeout(timer); timer = setTimeout(tick, 0); }
   function tick() {
-    const pos = position();
-    // Redraw the bar only when it moves by half a point, not on every pass.
-    const steps = innerWidth * 2, bar = S.duration ? Math.round(Math.min(pos / S.duration, 1) * steps) / steps : 0;
-    if (bar !== S.bar) { S.bar = bar; $('bar').style.transform = `scaleX(${bar})`; }
+    clearTimeout(timer);
+    if (document.hidden) return;
+    const pos = position(), steps = innerWidth, due = [];
+    const step = S.duration ? Math.min(Math.round(pos / S.duration * steps), steps) : 0;
+    if (step / steps !== S.bar) { S.bar = step / steps; $('bar').style.transform = `scaleX(${S.bar})`; }
+    if (S.duration && step < steps) due.push((step + .5) / steps * S.duration);
     if (S.lines.length) {
       let i = -1, lo = 0, hi = S.lines.length - 1;
       while (lo <= hi) { const m = (lo + hi) >> 1; if (S.lines[m].t + S.offset <= pos) { i = m; lo = m + 1; } else hi = m - 1; }
       if (i !== S.active) setActive(i);
+      if (i + 1 < S.lines.length) due.push(S.lines[i + 1].t + S.offset);
     }
-    // 20 times a second is plenty for lyrics; the frame callback still pauses it while hidden.
-    setTimeout(() => requestAnimationFrame(tick), 50);
+    if (S.playing && due.length) timer = setTimeout(tick, Math.max(0, Math.min(...due) - pos) * 1000 + 1);
   }
-  requestAnimationFrame(tick);
+  document.addEventListener('visibilitychange', wake);
 
   $('close').addEventListener('click', e => { e.currentTarget.blur(); window.ipc.postMessage('hide'); });
   $('controls').addEventListener('click', e => {
     const b = e.target.closest('button');
     if (b?.id === 'done') { b.blur(); finishTiming(); }
     else if (b?.id === 'like') { if (e.detail) b.blur(); toggleLike(); }
-    else if (b) { window.ipc.postMessage(b.dataset.cmd); if (e.detail) b.blur(); }
+    else if (b) {
+      window.ipc.postMessage(b.dataset.cmd);
+      if (e.detail) b.blur();
+      // Show it straight away; Spotify's answer follows and wins.
+      if (b.id === 'pp') { S.basePos = position(); S.baseAt = performance.now(); setPlaying(!S.playing); }
+    }
   });
   // Press and move drags the window; press and release on a line jumps to it.
   let press = null, dragged = false;

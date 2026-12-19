@@ -96,11 +96,7 @@ fn lookup(np: &NowPlaying) -> Result<Option<Record>, String> {
         .call()
         .map_err(|e| e.to_string())?;
     let results: Vec<SearchRecord> = read_json(resp)?;
-    let best = results
-        .into_iter()
-        .filter(|r| r.rec.has_lyrics())
-        .min_by(|a, b| score(a, np).total_cmp(&score(b, np)));
-    Ok(best.map(|r| r.rec))
+    Ok(pick(results, np.duration))
 }
 
 #[derive(Deserialize)]
@@ -111,10 +107,28 @@ struct SearchRecord {
     rec: Record,
 }
 
-/// Lower is better: duration distance, with a big penalty for unsynced results.
-fn score(r: &SearchRecord, np: &NowPlaying) -> f64 {
-    let unsynced = if r.rec.synced_lyrics.is_some() { 0.0 } else { 1000.0 };
-    (r.duration - np.duration).abs() + unsynced
+/// Another recording's times won't fit this one, so they only count this close to its length.
+const SAME_RECORDING: f64 = 3.0;
+
+/// The closest match with usable times, else the closest with words.
+fn pick(results: Vec<SearchRecord>, duration: f64) -> Option<Record> {
+    let off = |r: &SearchRecord| (r.duration - duration).abs();
+    let mut best = results
+        .into_iter()
+        .filter(|r| r.rec.has_lyrics())
+        .min_by(|a, b| {
+            let rank = |r: &SearchRecord| (!(r.rec.synced_lyrics.is_some() && off(r) <= SAME_RECORDING), off(r));
+            let (a, b) = (rank(a), rank(b));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+        })?;
+    if off(&best) > SAME_RECORDING
+        && let Some(synced) = best.rec.synced_lyrics.take()
+        && best.rec.plain_lyrics.is_none()
+    {
+        let words: Vec<String> = lrc::parse(&synced).into_iter().map(|l| l.text).collect();
+        best.rec.plain_lyrics = Some(words.join("\n"));
+    }
+    Some(best.rec)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(resp: ureq::Response) -> Result<T, String> {
@@ -141,7 +155,29 @@ pub fn clean_title(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_title;
+    use super::*;
+
+    fn rec(duration: f64, synced: Option<&str>, plain: Option<&str>) -> SearchRecord {
+        SearchRecord {
+            duration,
+            rec: Record { instrumental: false, synced_lyrics: synced.map(Into::into), plain_lyrics: plain.map(Into::into) },
+        }
+    }
+
+    #[test]
+    fn times_from_another_recording_are_not_used() {
+        let live = pick(vec![rec(210.0, Some("[00:01.00]hi\n[00:02.00]there"), None)], 400.0).unwrap();
+        assert!(live.synced_lyrics.is_none());
+        assert_eq!(live.plain_lyrics.as_deref(), Some("hi\nthere"));
+    }
+
+    #[test]
+    fn prefers_times_that_fit_then_the_closest_words() {
+        let r = pick(vec![rec(200.0, None, Some("exact")), rec(202.0, Some("[00:01.00]a"), None)], 200.0).unwrap();
+        assert!(r.synced_lyrics.is_some());
+        let r = pick(vec![rec(300.0, Some("[00:01.00]a"), None), rec(201.0, None, Some("near"))], 200.0).unwrap();
+        assert_eq!(r.plain_lyrics.as_deref(), Some("near"));
+    }
 
     #[test]
     fn cleans_titles() {

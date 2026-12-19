@@ -32,29 +32,29 @@ const SCRIPT: &str = r#"
 if application "Spotify" is running then
   tell application "Spotify"
     if player state is stopped then return "IDLE"
+    set us to character id 31 -- a separator no title contains
     set t to current track
     set art to ""
     try
       set art to artwork url of t
       if art is missing value then set art to ""
     end try
-    return (id of t) & tab & (name of t) & tab & (artist of t) & tab & (album of t) & tab & ((duration of t) as string) & tab & ((player position) as string) & tab & ((player state) as string) & tab & art
+    return (id of t) & us & (name of t) & us & (artist of t) & us & (album of t) & us & ((duration of t) as string) & us & ((player position) as string) & us & ((player state) as string) & us & art
   end tell
 else
   return "IDLE"
 end if
 "#;
 
-const PROCESS: &str = "Spotify";
-
-/// Cheap check that, unlike AppleScript, needs no permission and can't launch Spotify.
-pub fn is_running() -> bool {
-    Command::new("pgrep").args(["-x", PROCESS]).output().is_ok_and(|o| o.status.success())
-}
-
-pub fn status() -> Result<Status, String> {
+/// Reads what's playing, after running `command` if there is one. One process does both, so the
+/// answer comes back sooner. Never launches Spotify.
+pub fn run(command: Option<&str>) -> Result<Status, String> {
+    let script = match command {
+        Some(c) => SCRIPT.replacen("tell application \"Spotify\"\n", &format!("tell application \"Spotify\"\n{c}\n"), 1),
+        None => SCRIPT.to_string(),
+    };
     let out = Command::new("osascript")
-        .args(["-e", SCRIPT])
+        .args(["-e", &script])
         .output()
         .map_err(|e| format!("osascript: {e}"))?;
     if !out.status.success() {
@@ -63,27 +63,12 @@ pub fn status() -> Result<Status, String> {
     parse(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Runs a playback command. Does nothing if Spotify isn't running (rather than launching it).
-pub fn control(command: &str) -> Result<(), String> {
-    let script = format!(
-        "if application \"Spotify\" is running then\ntell application \"Spotify\"\n{command}\nend tell\nend if"
-    );
-    let out = Command::new("osascript")
-        .args(["-e", &script])
-        .output()
-        .map_err(|e| format!("osascript: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(())
-}
-
 pub fn parse(raw: &str) -> Result<Status, String> {
     let raw = raw.trim_end_matches(['\n', '\r']);
     if raw.trim() == "IDLE" || raw.trim().is_empty() {
         return Ok(Status::Idle);
     }
-    let f: Vec<&str> = raw.split('\t').collect();
+    let f: Vec<&str> = raw.split('\x1f').collect();
     if f.len() != 8 {
         return Err(format!("unexpected osascript output: {raw:?}"));
     }
@@ -107,7 +92,7 @@ mod tests {
 
     #[test]
     fn parses_track() {
-        let s = parse("spotify:track:abc\tSong\tArtist\tAlbum\t215000\t12.5\tplaying\thttps://example.com/a.jpg\n").unwrap();
+        let s = parse("spotify:track:abc\x1fSong\x1fArtist\x1fAlbum\x1f215000\x1f12.5\x1fplaying\x1fhttps://example.com/a.jpg\n").unwrap();
         let Status::Track(np) = s else { panic!() };
         assert_eq!(np.title, "Song");
         assert_eq!(np.duration, 215.0);
@@ -118,10 +103,16 @@ mod tests {
 
     #[test]
     fn handles_decimal_comma_and_pause() {
-        let s = parse("id\tA\tB\tC\t1000\t3,25\tpaused\t").unwrap();
+        let s = parse("id\x1fA\x1fB\x1fC\x1f1000\x1f3,25\x1fpaused\x1f").unwrap();
         let Status::Track(np) = s else { panic!() };
         assert_eq!(np.position, 3.25);
         assert!(!np.playing);
+    }
+
+    #[test]
+    fn titles_may_contain_tabs() {
+        let Status::Track(np) = parse("id\x1fA\tB\x1fC\x1fD\x1f1000\x1f1\x1fplaying\x1f").unwrap() else { panic!() };
+        assert_eq!(np.title, "A\tB");
     }
 
     #[test]

@@ -1,58 +1,47 @@
 mod account;
+mod likes;
 mod lrc;
 mod lyrics;
+mod mac;
 mod spotify;
 mod store;
+mod watcher;
 
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
 use spotify::Status;
-use std::{sync::{Arc, Mutex}, thread, time::{Duration, Instant}};
+use watcher::Signal;
+use std::sync::{Arc, Mutex};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    event_loop::{ControlFlow, EventLoopBuilder},
     window::{Window, WindowBuilder},
 };
-use wry::WebViewBuilder;
+use wry::{WebViewBuilder, WebViewBuilderExtDarwin};
+
+const PAGE: &str = include_str!("ui.html");
 
 const WIDTH: f64 = 400.0;
 const HEIGHT: f64 = 260.0;
-const POLL: Duration = Duration::from_millis(1000);
-/// How often to look for Spotify while it's closed.
-const POLL_CLOSED: Duration = Duration::from_secs(2);
-/// How often to look at the mouse while the popup is showing.
-const HOVER: Duration = Duration::from_millis(50);
-
 enum UserEvent {
     /// Spotify was opened (true) or quit (false).
     SpotifyOpen(bool),
+    Hover(Option<(i32, i32)>),
     Status(Status),
     Lyrics(lyrics::Lyrics),
     Ipc(String),
-    Liked(Liked),
+    Liked(likes::Liked),
+    /// macOS ended the page's process, usually to free memory.
+    PageDied,
     ToggleHotkey,
-}
-
-/// What the heart should show. `liked` is None when unknown, e.g. not signed in.
-#[derive(serde::Serialize)]
-struct Liked {
-    id: String,
-    liked: Option<bool>,
-    notice: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct LikeRequest {
-    id: String,
-    on: bool,
 }
 
 /// The mouse's position inside the window in page pixels, or None when it's elsewhere.
 ///
-/// macOS only sends hover events to a window that has focus, and this one usually doesn't.
+/// For when the popup appears under a mouse that isn't moving; otherwise macOS reports moves.
 fn pointer(window: &Window) -> Option<(i32, i32)> {
     // Each is scaled by its own monitor, so compare them unscaled.
     let mouse = window.cursor_position().ok()?.to_logical::<f64>(window.primary_monitor()?.scale_factor());
@@ -72,7 +61,25 @@ fn single_instance() -> Option<std::fs::File> {
     Some(file)
 }
 
+/// `lyricpip --sign-in`: connect Spotify without having to like a song first. A running popup picks it up.
+fn sign_in() -> Result<(), String> {
+    let account = account::Account::new(store::path()?.with_file_name("spotify.json"));
+    println!("Approve lyricpip in your browser. Waiting up to 5 minutes.");
+    account.sign_in(|url| {
+        let _ = std::process::Command::new("open").arg(url).status();
+    })?;
+    println!("Connected.");
+    Ok(())
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--sign-in") {
+        if let Err(e) = sign_in() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Started at login: stay hidden until Spotify opens, and keep running when dismissed.
     let background = std::env::args().any(|a| a == "--background");
     let Some(_lock) = single_instance() else {
@@ -111,15 +118,22 @@ fn main() {
 
     let proxy = event_loop.create_proxy();
     let ipc_proxy = proxy.clone();
-    let control_proxy = proxy.clone();
+    let died_proxy = proxy.clone();
+    let likes_proxy = proxy.clone();
     let account = Arc::new(account::Account::new(
         store::path().expect("home folder").with_file_name("spotify.json"),
     ));
+    let likes = likes::start(account, move |l| {
+        let _ = likes_proxy.send_event(UserEvent::Liked(l));
+    });
     let webview = WebViewBuilder::new()
         .with_transparent(true)
         // Let buttons respond to the first click even when another app has focus.
         .with_accept_first_mouse(true)
-        .with_html(include_str!("ui.html"))
+        .with_html(PAGE)
+        .with_on_web_content_process_terminate_handler(move || {
+            let _ = died_proxy.send_event(UserEvent::PageDied);
+        })
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().clone()));
         })
@@ -139,35 +153,51 @@ fn main() {
         }
     }));
 
-    spawn_poller(proxy, account.clone());
+    let watcher = watcher::start(proxy.clone(), likes.clone(), !background);
+    let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    let tx = watcher.clone();
+    let observers = mac::watch_spotify(mtm, move |event| {
+        let _ = tx.send(Signal::Spotify(event));
+    });
+    let view = {
+        use tao::platform::macos::WindowExtMacOS;
+        // SAFETY: tao returns the window's live content view.
+        unsafe { objc2::rc::Retained::retain(window.ns_view().cast::<objc2_app_kit::NSView>()) }.expect("content view")
+    };
+    let pointer_proxy = proxy.clone();
+    let pointer_area = mac::watch_pointer(mtm, view, move |at| {
+        let _ = pointer_proxy.send_event(UserEvent::Hover(at));
+    });
 
     let mut visible = !background;
     let mut ready = false;
-    let mut hover: Option<(i32, i32)> = None;
     // Latest payloads, replayed once the page reports it's ready.
     let mut last_status: Option<String> = None;
     let mut last_lyrics: Option<String> = None;
+    let mut last_liked: Option<likes::Liked> = None;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        let _keep_alive = (&hotkeys, &_lock);
+        let _keep_alive = (&hotkeys, &_lock, &observers, &pointer_area);
         let js = |call: &str, json: &str| {
             let _ = webview.evaluate_script(&format!("window.lp && window.lp.{call}({json})"));
         };
 
-        if ready {
-            let now = if visible { pointer(&window) } else { None };
-            if now != hover {
-                hover = now;
-                js("hover", &serde_json::to_string(&hover).unwrap());
-            }
-        }
+        let show = |visible: &mut bool, now: bool| {
+            *visible = now;
+            window.set_visible(now);
+            let at = if now { pointer(&window) } else { None };
+            js("hover", &serde_json::to_string(&at).unwrap());
+        };
+        let control = |command: String| {
+            let _ = watcher.send(Signal::Control(command));
+        };
 
         match event {
             Event::UserEvent(UserEvent::SpotifyOpen(open)) => {
-                visible = open;
-                window.set_visible(open);
+                show(&mut visible, open);
             }
+            Event::UserEvent(UserEvent::Hover(at)) => js("hover", &serde_json::to_string(&at).unwrap()),
             Event::UserEvent(UserEvent::Status(s)) => {
                 let json = serde_json::to_string(&s).unwrap();
                 if ready {
@@ -183,11 +213,22 @@ fn main() {
                 last_lyrics = Some(json);
             }
             Event::UserEvent(UserEvent::Liked(l)) => {
-                js("liked", &serde_json::to_string(&l).unwrap());
+                if ready {
+                    js("liked", &serde_json::to_string(&l).unwrap());
+                }
+                // Kept as plain state: a replay shouldn't repeat the notice.
+                last_liked = Some(likes::Liked { notice: None, seq: None, ..l });
+            }
+            Event::UserEvent(UserEvent::PageDied) => {
+                ready = false;
+                if let Err(e) = webview.load_html(PAGE) {
+                    eprintln!("lyricpip: reload: {e}");
+                }
             }
             Event::UserEvent(UserEvent::ToggleHotkey) => {
-                visible = !visible;
-                window.set_visible(visible);
+                let now = !visible;
+                show(&mut visible, now);
+                let _ = watcher.send(Signal::Visible(now));
             }
             Event::UserEvent(UserEvent::Ipc(msg)) => match msg.as_str() {
                 "ready" => {
@@ -198,10 +239,14 @@ fn main() {
                     if let Some(l) = &last_lyrics {
                         js("lyrics", l);
                     }
+                    if let Some(l) = &last_liked {
+                        js("liked", &serde_json::to_string(l).unwrap());
+                    }
+                    let _ = watcher.send(Signal::Refresh);
                 }
-                "playpause" => control(&control_proxy, "playpause"),
-                "next" => control(&control_proxy, "next track"),
-                "prev" => control(&control_proxy, "previous track"),
+                "playpause" => control("playpause".into()),
+                "next" => control("next track".into()),
+                "prev" => control("previous track".into()),
                 // Start of tap-to-sync: make sure Space reaches the popup.
                 "focus" => {
                     window.set_focus();
@@ -213,18 +258,18 @@ fn main() {
                 // In the background Q only hides, so the popup still comes back with Spotify.
                 "quit" if !background => *control_flow = ControlFlow::Exit,
                 "hide" | "quit" => {
-                    visible = false;
-                    window.set_visible(false);
+                    show(&mut visible, false);
+                    let _ = watcher.send(Signal::Visible(false));
                 }
                 other => {
                     if let Some(json) = other.strip_prefix("like:") {
                         if let Ok(r) = serde_json::from_str(json) {
-                            like(&control_proxy, &account, r);
+                            let _ = likes.send(likes::Job::Click(r));
                         }
                     } else if let Some(t) = other.strip_prefix("seek:") {
                         // Parsed, not passed through: this ends up in an AppleScript.
                         if let Some(t) = t.parse::<f64>().ok().filter(|t| t.is_finite() && *t >= 0.0) {
-                            control(&control_proxy, format!("set player position to {t:.3}"));
+                            control(format!("set player position to {t:.3}"));
                         }
                     } else if let Some(json) = other.strip_prefix("save:") {
                         let saved = serde_json::from_str(json)
@@ -241,118 +286,6 @@ fn main() {
                 *control_flow = ControlFlow::Exit
             }
             _ => {}
-        }
-
-        if visible && *control_flow != ControlFlow::Exit {
-            *control_flow = ControlFlow::WaitUntil(Instant::now() + HOVER);
-        }
-    });
-}
-
-/// Sends a playback command off the UI thread, then refreshes the popup without waiting for a poll.
-fn control(proxy: &EventLoopProxy<UserEvent>, command: impl Into<String>) {
-    let proxy = proxy.clone();
-    let command = command.into();
-    thread::spawn(move || {
-        if let Err(e) = spotify::control(&command) {
-            eprintln!("lyricpip: {command}: {e}");
-        }
-        if let Ok(s) = spotify::status() {
-            let _ = proxy.send_event(UserEvent::Status(s));
-        }
-    });
-}
-
-/// Adds or removes a Liked Song off the UI thread, signing in first if needed.
-fn like(proxy: &EventLoopProxy<UserEvent>, account: &Arc<account::Account>, r: LikeRequest) {
-    let (proxy, account) = (proxy.clone(), account.clone());
-    thread::spawn(move || {
-        let tell = |liked, notice: &str| {
-            let notice = Some(notice.to_string());
-            let _ = proxy.send_event(UserEvent::Liked(Liked { id: r.id.clone(), liked, notice }));
-        };
-        let result = account.set_liked(&r.id, r.on).and_then(|done| {
-            if done {
-                return Ok(true);
-            }
-            tell(Some(!r.on), "Sign in on your browser");
-            let opened = |url: &str| {
-                let _ = std::process::Command::new("open").arg(url).status();
-            };
-            Ok(account.sign_in(opened)? && account.set_liked(&r.id, r.on)?)
-        });
-        match result {
-            Ok(true) if r.on => tell(Some(true), "Added to Liked Songs"),
-            Ok(true) => tell(Some(false), "Removed from Liked Songs"),
-            Ok(false) => {} // a newer sign-in took over
-            Err(e) => {
-                eprintln!("lyricpip: like: {e}");
-                tell(Some(!r.on), &e);
-            }
-        }
-    });
-}
-
-/// Reports Spotify opening and quitting. While it's open, polls it once a second and fetches lyrics on a separate thread whenever the track changes.
-fn spawn_poller(proxy: EventLoopProxy<UserEvent>, account: Arc<account::Account>) {
-    thread::spawn(move || {
-        let mut current_id: Option<String> = None;
-        let mut last_err: Option<String> = None;
-        let mut open = false;
-        loop {
-            // Only look for the process when the last poll didn't already prove it's there.
-            if current_id.is_none() {
-                let now_open = spotify::is_running();
-                if now_open != open {
-                    open = now_open;
-                    let _ = proxy.send_event(UserEvent::SpotifyOpen(open));
-                }
-                if !open {
-                    if proxy.send_event(UserEvent::Status(Status::Idle)).is_err() {
-                        return;
-                    }
-                    thread::sleep(POLL_CLOSED);
-                    continue;
-                }
-            }
-            let status = match spotify::status() {
-                Ok(s) => {
-                    last_err = None;
-                    s
-                }
-                Err(e) => {
-                    // -1743: the user declined, or hasn't allowed, Automation access.
-                    let blocked = e.contains("-1743");
-                    if last_err.as_deref() != Some(&e) {
-                        eprintln!("lyricpip: spotify: {e}");
-                        last_err = Some(e);
-                    }
-                    if blocked { Status::Blocked } else { Status::Idle }
-                }
-            };
-            match &status {
-                Status::Track(np) if current_id.as_deref() != Some(&np.id) => {
-                    current_id = Some(np.id.clone());
-                    let (id, liked_proxy, account) = (np.id.clone(), proxy.clone(), account.clone());
-                    thread::spawn(move || match account.is_liked(&id) {
-                        Ok(None) => {}
-                        Ok(liked) => {
-                            let _ = liked_proxy.send_event(UserEvent::Liked(Liked { id, liked, notice: None }));
-                        }
-                        Err(e) => eprintln!("lyricpip: liked: {e}"),
-                    });
-                    let (np, proxy) = (np.clone(), proxy.clone());
-                    thread::spawn(move || {
-                        let _ = proxy.send_event(UserEvent::Lyrics(lyrics::fetch(&np)));
-                    });
-                }
-                Status::Idle | Status::Blocked => current_id = None,
-                _ => {}
-            }
-            if proxy.send_event(UserEvent::Status(status)).is_err() {
-                return; // event loop gone
-            }
-            thread::sleep(POLL);
         }
     });
 }

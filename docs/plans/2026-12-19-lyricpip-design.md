@@ -15,12 +15,20 @@ Floating, always-on-top "picture-in-picture" lyrics window for whatever Spotify 
   while there is a notice or tap-to-sync instructions to read.
 
 ## Data flow
-1. Poller thread calls `osascript` every 1s → `NowPlaying` → event loop → `window.lp.np(json)`.
-2. On track-id change, a fetch thread queries LRCLIB `/api/get` (exact match incl. duration),
-   falling back to `/api/search` with a cleaned title → `window.lp.lyrics(json)` tagged with track id
-   (stale responses are dropped in JS).
-3. JS interpolates playback position between polls with `requestAnimationFrame`, highlights the
-   active line and smooth-scrolls it to centre. Seek/pause are picked up on the next poll.
+Nothing polls while Spotify is closed, the popup is hidden, or the song is paused.
+
+1. `mac.rs` passes on what macOS announces: Spotify launching and quitting (`NSWorkspace`), track and
+   play/pause changes (Spotify's `PlaybackStateChanged` notification), and the mouse (a tracking area,
+   since a window without focus gets no hover events).
+2. `watcher.rs`, one thread, owns what's playing. On a change it reads the track with `osascript`, sends
+   the page the status first, then starts the lyrics and liked lookups. Playback commands run here too,
+   so they stay in order. While a song plays in a visible popup it also asks Spotify for just the
+   position once a second, with a direct Apple event, to catch seeks.
+3. Lyrics come from LRCLIB `/api/get`, then `/api/search` with a cleaned title. Times are used only from
+   a recording within 3s of the same length. Failed lookups retry with backoff while the song is on.
+4. `likes.rs`, one thread, runs Liked Songs requests in order; the page ignores answers to older clicks.
+5. The page keeps its own clock and sets one timer for the next line or progress step. If macOS ends the
+   page's process, it is reloaded and the latest state replayed.
 
 ## Timing fixes
 - `[` / `]` shift a song's lyrics 0.5s earlier / later.

@@ -42,12 +42,19 @@ struct TokenResponse {
     refresh_token: Option<String>,
 }
 
+#[derive(Default)]
+struct Tokens {
+    access: Option<(String, Instant)>,
+    /// A newer refresh token than the file has, because writing it failed. The old one may be dead.
+    unsaved: Option<String>,
+}
+
 pub struct Account {
     accounts_url: String,
     api_url: String,
     config: PathBuf,
     /// Also held while refreshing: a refresh token may only work once.
-    access: Mutex<Option<(String, Instant)>>,
+    tokens: Mutex<Tokens>,
     /// Bumped by each sign-in, so a new one replaces one that was abandoned in the browser.
     login: AtomicU64,
 }
@@ -58,7 +65,7 @@ impl Account {
             accounts_url: "https://accounts.spotify.com".into(),
             api_url: "https://api.spotify.com/v1".into(),
             config,
-            access: Mutex::new(None),
+            tokens: Mutex::default(),
             login: AtomicU64::new(0),
         }
     }
@@ -93,7 +100,7 @@ impl Account {
             let sent = if method == "GET" { req.call() } else { req.send_bytes(&[]) };
             match sent {
                 Ok(r) => return r.into_string().map(Some).map_err(|e| e.to_string()),
-                Err(ureq::Error::Status(401, _)) if !retry => *self.access.lock().unwrap() = None,
+                Err(ureq::Error::Status(401, _)) if !retry => self.tokens.lock().unwrap().access = None,
                 Err(ureq::Error::Status(429, _)) => return Err("Spotify is busy. Try again soon".into()),
                 Err(ureq::Error::Status(code, _)) => return Err(format!("Spotify said no ({code})")),
                 Err(_) => return Err("Couldn't reach Spotify".into()),
@@ -103,13 +110,16 @@ impl Account {
     }
 
     fn token(&self) -> Result<Option<String>, String> {
-        let mut access = self.access.lock().unwrap();
-        if let Some((token, expires)) = &*access
+        let mut tokens = self.tokens.lock().unwrap();
+        if let Some((token, expires)) = &tokens.access
             && Instant::now() < *expires
         {
             return Ok(Some(token.clone()));
         }
         let mut config = self.load()?;
+        if let Some(newer) = tokens.unsaved.clone() {
+            config.refresh_token = Some(newer);
+        }
         let Some(refresh) = config.refresh_token.clone() else { return Ok(None) };
         let sent = agent().post(&format!("{}/api/token", self.accounts_url)).send_form(&[
             ("grant_type", "refresh_token"),
@@ -117,13 +127,14 @@ impl Account {
             ("client_id", &config.client_id),
         ]);
         match sent {
-            Ok(r) => self.accept(&mut config, &mut access, r).map(Some),
+            Ok(r) => self.accept(&mut config, &mut tokens, r).map(Some),
             // Expired (after 6 months) or revoked: sign in again.
             Err(ureq::Error::Status(400, r)) => {
                 if !r.into_string().is_ok_and(|b| b.contains("invalid_grant")) {
                     return Err("Spotify sign-in failed (400)".into());
                 }
                 config.refresh_token = None;
+                tokens.unsaved = None;
                 self.save(&config)?;
                 Ok(None)
             }
@@ -135,7 +146,7 @@ impl Account {
     fn accept(
         &self,
         config: &mut Config,
-        access: &mut Option<(String, Instant)>,
+        tokens: &mut Tokens,
         response: ureq::Response,
     ) -> Result<String, String> {
         let body = response.into_string().map_err(|e| e.to_string())?;
@@ -143,10 +154,18 @@ impl Account {
         let t: TokenResponse = serde_json::from_str(&body).map_err(|_| "Unexpected sign-in reply")?;
         if t.refresh_token.is_some() {
             config.refresh_token = t.refresh_token;
-            self.save(config)?;
+        }
+        if tokens.unsaved.is_some() || config.refresh_token != self.load().ok().and_then(|c| c.refresh_token) {
+            tokens.unsaved = match self.save(config) {
+                Ok(()) => None,
+                Err(e) => {
+                    eprintln!("lyricpip: {e}"); // carry on; the next refresh tries again
+                    config.refresh_token.clone()
+                }
+            };
         }
         let expires = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(60));
-        *access = Some((t.access_token.clone(), expires));
+        tokens.access = Some((t.access_token.clone(), expires));
         Ok(t.access_token)
     }
 
@@ -209,8 +228,8 @@ impl Account {
                 ureq::Error::Status(code, _) => format!("Spotify sign-in failed ({code})"),
                 _ => "Couldn't reach Spotify".into(),
             })?;
-        let mut access = self.access.lock().unwrap();
-        self.accept(&mut config, &mut access, response)?;
+        let mut tokens = self.tokens.lock().unwrap();
+        self.accept(&mut config, &mut tokens, response)?;
         Ok(true)
     }
 
@@ -280,12 +299,12 @@ fn challenge(verifier: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
 
     /// Serves canned (status, body) replies in order and reports each request it saw.
-    fn fake_spotify(replies: Vec<(u16, &'static str)>) -> (String, mpsc::Receiver<String>) {
+    pub fn fake_spotify(replies: Vec<(u16, &'static str)>) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
@@ -313,7 +332,7 @@ mod tests {
         (base, rx)
     }
 
-    fn account(name: &str, base: &str, refresh: Option<&str>) -> Account {
+    pub fn account(name: &str, base: &str, refresh: Option<&str>) -> Account {
         let dir = std::env::temp_dir().join(format!("lyricpip-account-{}-{name}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut a = Account::new(dir.join("spotify.json"));
@@ -382,6 +401,39 @@ mod tests {
         assert!(all[0].contains("refresh_token=r1") && all[2].contains("refresh_token=r2"));
         assert!(all[3].contains("Bearer a2"));
         assert_eq!(a.load().unwrap().refresh_token.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_saved_still_works() {
+        let (base, seen) = fake_spotify(vec![
+            (200, r#"{"access_token":"a1","expires_in":0,"refresh_token":"r2"}"#), (200, ""),
+            (200, r#"{"access_token":"a2","expires_in":3600}"#), (200, ""),
+        ]);
+        let a = account("nosave", &base, Some("r1"));
+        let block = a.config.with_extension("json.tmp");
+        fs::create_dir_all(block.join("in the way")).unwrap();
+        assert_eq!(a.set_liked("spotify:track:x", true), Ok(true));
+        fs::remove_dir_all(&block).unwrap();
+        assert_eq!(a.set_liked("spotify:track:x", true), Ok(true));
+        let all: Vec<String> = (0..4).map(|_| seen.recv().unwrap()).collect();
+        assert!(all[2].contains("refresh_token=r2"));
+        assert_eq!(a.load().unwrap().refresh_token.as_deref(), Some("r2"), "saved once possible");
+    }
+
+    /// Needs a real sign-in and Spotify open: `cargo test -- --ignored`. Only reads.
+    #[test]
+    #[ignore]
+    fn reads_the_real_library() {
+        let a = Account::new(crate::store::path().unwrap().with_file_name("spotify.json"));
+        let saved = a.request("GET", "/me/tracks?limit=1", "").unwrap().expect("signed in");
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let track = &saved["items"][0]["track"];
+        let liked = a.is_liked(track["uri"].as_str().expect("a liked song")).unwrap();
+        eprintln!("most recently liked, {}: {liked:?}", track["name"]);
+        assert_eq!(liked, Some(true));
+        if let Ok(crate::spotify::Status::Track(np)) = crate::spotify::run(None) {
+            eprintln!("playing now, {:?}: {:?}", np.title, a.is_liked(&np.id).unwrap());
+        }
     }
 
     #[test]
