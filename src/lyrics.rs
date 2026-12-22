@@ -95,14 +95,20 @@ fn lookup(np: &NowPlaying) -> Result<Option<Record>, String> {
         .query("artist_name", &np.artist)
         .call()
         .map_err(|e| e.to_string())?;
-    let results: Vec<SearchRecord> = read_json(resp)?;
-    Ok(pick(results, np.duration))
+    Ok(pick(parse_search(&resp.into_string().map_err(|e| e.to_string())?)?, np.duration))
+}
+
+/// Skips entries that don't parse, so one odd one can't spoil the rest.
+fn parse_search(body: &str) -> Result<Vec<SearchRecord>, String> {
+    let all: Vec<serde_json::Value> = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 #[derive(Deserialize)]
 struct SearchRecord {
+    /// Some entries have no length.
     #[serde(default)]
-    duration: f64,
+    duration: Option<f64>,
     #[serde(flatten)]
     rec: Record,
 }
@@ -112,7 +118,7 @@ const SAME_RECORDING: f64 = 3.0;
 
 /// The closest match with usable times, else the closest with words.
 fn pick(results: Vec<SearchRecord>, duration: f64) -> Option<Record> {
-    let off = |r: &SearchRecord| (r.duration - duration).abs();
+    let off = |r: &SearchRecord| r.duration.map_or(f64::INFINITY, |d| (d - duration).abs());
     let mut best = results
         .into_iter()
         .filter(|r| r.rec.has_lyrics())
@@ -159,9 +165,21 @@ mod tests {
 
     fn rec(duration: f64, synced: Option<&str>, plain: Option<&str>) -> SearchRecord {
         SearchRecord {
-            duration,
+            duration: Some(duration),
             rec: Record { instrumental: false, synced_lyrics: synced.map(Into::into), plain_lyrics: plain.map(Into::into) },
         }
+    }
+
+    #[test]
+    fn odd_entries_do_not_spoil_a_search() {
+        let body = r#"[
+            {"duration": null, "instrumental": false, "plainLyrics": "a", "syncedLyrics": "[00:01.00]a"},
+            {"duration": 168.0, "instrumental": null, "plainLyrics": "b", "syncedLyrics": "[00:01.00]b"},
+            {"duration": 168.0, "instrumental": false, "plainLyrics": "c", "syncedLyrics": "[00:01.00]c"}
+        ]"#;
+        let results = parse_search(body).unwrap();
+        assert_eq!(results.len(), 2, "the length-less entry is kept, the broken one skipped");
+        assert_eq!(pick(results, 167.7).unwrap().plain_lyrics.as_deref(), Some("c"));
     }
 
     #[test]
